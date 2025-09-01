@@ -18,8 +18,28 @@ from hd_utils import (Config, calculate_fid_3d, generate_mlp_from_weights,
 from siren import sdf_meshing
 from siren.dataio import anime_read
 from siren.experiment_scripts.test_sdf import SDFDecoder
+from encoder.dino_wrapper import DinoWrapper
+import einops
+from pdb import set_trace as bb
+from torch import nn
 
 
+class TokenCompressor(nn.Module): 
+    def __init__(self): 
+        super().__init__() 
+        self.conv = nn.Conv1d( in_channels=128, # 特征维度 
+        out_channels=128, # 保持不变 
+        kernel_size=17, # 卷积核大小（可以调） 
+        stride=18, # 步长，约等于 1182/64 
+        padding=0 
+    ) 
+
+    def forward(self, x):
+        # x: [B, 1182, 128] 
+        x = x.transpose(1, 2) # → [B, 128, 1182] 
+        x = self.conv(x) # → [B, 128, ~64] 
+        x = x.transpose(1, 2) # → [B, 64, 128] 
+        return x
 class HyperDiffusion(pl.LightningModule):
     def __init__(
         self, model, train_dt, val_dt, test_dt, mlp_kwargs, image_shape, method, cfg
@@ -52,25 +72,38 @@ class HyperDiffusion(pl.LightningModule):
             loss_type=LossType[cfg.diff_config.params.loss_type],
             diff_pl_module=self,
         )
+        self.encoder = DinoWrapper("facebook/dino-vitb16", freeze=False)
+        self.mlp1 = nn.Sequential(
+            nn.Linear(768, 512),
+            nn.SiLU(),
+            nn.Linear(512, 128)
+        )
+        self.conv_64 = TokenCompressor()
+        self.mlp2 = nn.Sequential(
+            nn.Linear(18944, 18689)  # Directly map from 18944 to 18689
+        )
 
-    def forward(self, images):
+    def forward(self, images, cond_embedding):
         t = (
             torch.randint(0, high=self.diff.num_timesteps, size=(images.shape[0],))
             .long()
             .to(self.device)
         )
+
         images = images * self.cfg.normalization_factor
-        x_t, e = self.diff.q_sample(images, t)
+        x_t, e = self.diff.q_sample(images, t, cond_embedding)
         x_t = x_t.float()
         e = e.float()
-        return self.model(x_t, t), e
+        return self.model(x_t, t, cond_embedding), e
 
     def configure_optimizers(self):
         optimizer = torch.optim.AdamW(self.parameters(), lr=Config.get("lr"))
         if self.cfg.scheduler:
-            scheduler = torch.optim.lr_scheduler.StepLR(
-                optimizer, step_size=self.cfg.scheduler_step, gamma=0.9
-            )
+            scheduler = {
+                "scheduler": torch.optim.lr_scheduler.StepLR(
+                    optimizer, step_size=self.cfg.scheduler_step, gamma=0.9
+                ),  
+            }
             return [optimizer], [scheduler]
         return optimizer
 
@@ -89,30 +122,31 @@ class HyperDiffusion(pl.LightningModule):
         vox_grid.vertices = vert
         return vox_grid
 
+    def encode(self, img, pose):
+        B, N, H, W, C = img.shape
+        img = einops.rearrange(img, "B N H W C -> B N C H W")
+        pose = einops.rearrange(pose, "B N H W -> B N (H W)")
+        feat = self.encoder(img, pose)
+        feat = einops.rearrange(feat, "(B N) L D -> B (N L) D", B=B, N=N)
+        return feat
+
     def training_step(self, train_batch, batch_idx):
         # Extract input_data (either voxel or weight) which is the first element of the tuple
-        input_data = train_batch[0]
+        bb()
+        input_data = train_batch['weights']
+        cond_img = train_batch["cond_img"]
+        cond_pose = train_batch["cond_pose"]
+        cond_embedding = self.encode(cond_img, cond_pose)
+        cond_embedding = self.mlp1(cond_embedding)
+        cond_embedding = self.conv_64(cond_embedding)
+        cond_embedding = cond_embedding.reshape(cond_embedding.shape[0], -1)
 
         # At the first step output first element in the dataset as a sanit check
         if "hyper" in self.method and self.trainer.global_step == 0:
             curr_weights = Config.get("curr_weights")
             img = input_data[0].flatten()[:curr_weights]
             print(img.shape)
-            mlp = generate_mlp_from_weights(img, self.mlp_kwargs)
-            sdf_decoder = SDFDecoder(
-                self.mlp_kwargs.model_type,
-                None,
-                "nerf" if self.mlp_kwargs.model_type == "nerf" else "mlp",
-                self.mlp_kwargs,
-            )
-            sdf_decoder.model = mlp.cuda()
-            if not self.mlp_kwargs.move:
-                sdf_meshing.create_mesh(
-                    sdf_decoder,
-                    "meshes/first_mesh",
-                    N=128,
-                    level=0.5 if self.mlp_kwargs.output_type == "occ" else 0,
-                )
+            mlp = generate_mlp_from_weights(img, self.mlp_kwargs).cuda()
 
             print("Input images shape:", input_data.shape)
         elif self.method == "raw_3d" and self.trainer.global_step == 0:
@@ -164,6 +198,7 @@ class HyperDiffusion(pl.LightningModule):
             self.model,
             input_data * self.cfg.normalization_factor,
             t,
+            cond_embedding,
             self.mlp_kwargs,
             self.logger,
             model_kwargs=None,
@@ -175,121 +210,129 @@ class HyperDiffusion(pl.LightningModule):
         return loss
 
     def validation_step(self, val_batch, batch_idx):
+        input_data = val_batch['weights']
+        cond_img = val_batch["cond_img"]
+        cond_pose = val_batch["cond_pose"]
+        cond_embedding = self.encode(cond_img, cond_pose)
+        cond_embedding = self.mlp1(cond_embedding)
+        cond_embedding = self.conv_64(cond_embedding)
+        cond_embedding = cond_embedding.reshape(cond_embedding.shape[0], -1)
+
         metric_fn = (
             self.calc_metrics_4d
             if self.cfg.mlp_config.params.move
             else self.calc_metrics
         )
-        metrics = metric_fn("train")
+        metrics = metric_fn("train", cond_embedding)
         for metric_name in metrics:
             self.log("train/" + metric_name, metrics[metric_name])
-        metrics = metric_fn("val")
+        metrics = metric_fn("val", cond_embedding)
         for metric_name in metrics:
             self.log("val/" + metric_name, metrics[metric_name])
 
-    def training_epoch_end(self, outputs: EPOCH_OUTPUT) -> None:
-        epoch_loss = sum(output["loss"] for output in outputs) / len(outputs)
-        self.log("epoch_loss", epoch_loss)
+    # def training_epoch_end(self, outputs: EPOCH_OUTPUT) -> None:
+    #     epoch_loss = sum(output["loss"] for output in outputs) / len(outputs)
+    #     self.log("epoch_loss", epoch_loss)
 
-        # Handle 3D/4D sample generation
-        if self.method == "hyper_3d":
-            if self.current_epoch % 10 == 0:
-                x_0s = (
-                    self.diff.ddim_sample_loop(self.model, (4, *self.image_size[1:]))
-                    .cpu()
-                    .float()
-                )
-                x_0s = x_0s / self.cfg.normalization_factor
-                print(
-                    "x_0s[0].stats",
-                    x_0s.min().item(),
-                    x_0s.max().item(),
-                    x_0s.mean().item(),
-                    x_0s.std().item(),
-                )
-                if self.mlp_kwargs.move:
-                    for i, x_0 in enumerate(x_0s):
-                        out_imgs = []
-                        mesh_frames, _ = self.generate_meshes(
-                            x_0.unsqueeze(0), None, res=256
-                        )
-                        for mesh in mesh_frames:
-                            rot_matrix = Rotation.from_euler(
-                                "zyx", [45, 180, 90], degrees=True
-                            )
-                            mesh.vertices = rot_matrix.apply(mesh.vertices)
-                            img, _ = render_mesh(mesh)
+    #     # Handle 3D/4D sample generation
+    #     if self.method == "hyper_3d":
+    #         if self.current_epoch % 10 == 0:
+    #             x_0s = (
+    #                 self.diff.ddim_sample_loop(self.model, (4, *self.image_size[1:]))
+    #                 .cpu()
+    #                 .float()
+    #             )
+    #             x_0s = x_0s / self.cfg.normalization_factor
+    #             print(
+    #                 "x_0s[0].stats",
+    #                 x_0s.min().item(),
+    #                 x_0s.max().item(),
+    #                 x_0s.mean().item(),
+    #                 x_0s.std().item(),
+    #             )
+    #             if self.mlp_kwargs.move:
+    #                 for i, x_0 in enumerate(x_0s):
+    #                     out_imgs = []
+    #                     mesh_frames, _ = self.generate_meshes(
+    #                         x_0.unsqueeze(0), None, res=256
+    #                     )
+    #                     for mesh in mesh_frames:
+    #                         rot_matrix = Rotation.from_euler(
+    #                             "zyx", [45, 180, 90], degrees=True
+    #                         )
+    #                         mesh.vertices = rot_matrix.apply(mesh.vertices)
+    #                         img, _ = render_mesh(mesh)
 
-                            out_imgs.append(img)
-                        self.logger.experiment.log(
-                            {
-                                f"generated_renders_{i}": wandb.Video(
-                                    np.transpose(np.array(out_imgs), axes=(0, 3, 1, 2)),
-                                    fps=12,
-                                )
-                            }
-                        )
-                else:
-                    meshes, sdfs = self.generate_meshes(x_0s, None, res=512)
-                    for mesh in meshes:
-                        mesh.vertices *= 2
-                    print(
-                        "sdfs.stats",
-                        sdfs.min().item(),
-                        sdfs.max().item(),
-                        sdfs.mean().item(),
-                        sdfs.std().item(),
-                    )
-                    out_imgs = render_meshes(meshes)
-                    self.logger.log_image(
-                        "generated_renders", out_imgs, step=self.current_epoch
-                    )
-        # Handle Voxel baseline sample generation
-        elif self.method == "raw_3d":
-            if self.current_epoch % 5 == 0:
-                x_0s = (
-                    self.diff.ddim_sample_loop(
-                        self.model, (self.cfg.batch_size, *self.image_size[1:])
-                    )
-                    .cpu()
-                    .float()
-                )
-                print(
-                    "x_0s[0].stats",
-                    x_0s.min().item(),
-                    x_0s.max().item(),
-                    x_0s.mean().item(),
-                    x_0s.std().item(),
-                )
-                if self.cfg.mlp_config.params.move:
-                    rot_matrix = Rotation.from_euler("zyx", [45, 180, 90], degrees=True)
-                    for i, voxel_frames in enumerate(x_0s):
-                        out_imgs = []
-                        for voxel in voxel_frames[0]:
-                            grid = voxel.cpu().numpy()
-                            vox_grid_mesh = self.grid_to_mesh(grid)
-                            vox_grid_mesh.vertices = (
-                                rot_matrix.apply(vox_grid_mesh.vertices) * 0.9
-                            )
-                            img, _ = render_mesh(vox_grid_mesh)
-                            out_imgs.append(img)
-                        self.logger.experiment.log(
-                            {
-                                f"generated_render_videos_{i}": wandb.Video(
-                                    np.transpose(np.array(out_imgs), axes=(0, 3, 1, 2)),
-                                    fps=12,
-                                )
-                            }
-                        )
-                else:
-                    imgs = []
-                    for vox_grid in x_0s:
-                        vox_grid_mesh = self.grid_to_mesh(vox_grid[0])
-                        img, _ = render_mesh(vox_grid_mesh)
-                        imgs.append(img)
-                    self.logger.log_image(
-                        "generated_renders", imgs, step=self.current_epoch
-                    )
+    #                         out_imgs.append(img)
+    #                     self.logger.experiment.log(
+    #                         {
+    #                             f"generated_renders_{i}": wandb.Video(
+    #                                 np.transpose(np.array(out_imgs), axes=(0, 3, 1, 2)),
+    #                                 fps=12,
+    #                             )
+    #                         }
+    #                     )
+    #             else:
+    #                 meshes, sdfs = self.generate_meshes(x_0s, None, res=512)
+    #                 for mesh in meshes:
+    #                     mesh.vertices *= 2
+    #                 print(
+    #                     "sdfs.stats",
+    #                     sdfs.min().item(),
+    #                     sdfs.max().item(),
+    #                     sdfs.mean().item(),
+    #                     sdfs.std().item(),
+    #                 )
+    #                 out_imgs = render_meshes(meshes)
+    #                 self.logger.log_image(
+    #                     "generated_renders", out_imgs, step=self.current_epoch
+    #                 )
+    #     # Handle Voxel baseline sample generation
+    #     elif self.method == "raw_3d":
+    #         if self.current_epoch % 5 == 0:
+    #             x_0s = (
+    #                 self.diff.ddim_sample_loop(
+    #                     self.model, (self.cfg.batch_size, *self.image_size[1:])
+    #                 )
+    #                 .cpu()
+    #                 .float()
+    #             )
+    #             print(
+    #                 "x_0s[0].stats",
+    #                 x_0s.min().item(),
+    #                 x_0s.max().item(),
+    #                 x_0s.mean().item(),
+    #                 x_0s.std().item(),
+    #             )
+    #             if self.cfg.mlp_config.params.move:
+    #                 rot_matrix = Rotation.from_euler("zyx", [45, 180, 90], degrees=True)
+    #                 for i, voxel_frames in enumerate(x_0s):
+    #                     out_imgs = []
+    #                     for voxel in voxel_frames[0]:
+    #                         grid = voxel.cpu().numpy()
+    #                         vox_grid_mesh = self.grid_to_mesh(grid)
+    #                         vox_grid_mesh.vertices = (
+    #                             rot_matrix.apply(vox_grid_mesh.vertices) * 0.9
+    #                         )
+    #                         img, _ = render_mesh(vox_grid_mesh)
+    #                         out_imgs.append(img)
+    #                     self.logger.experiment.log(
+    #                         {
+    #                             f"generated_render_videos_{i}": wandb.Video(
+    #                                 np.transpose(np.array(out_imgs), axes=(0, 3, 1, 2)),
+    #                                 fps=12,
+    #                             )
+    #                         }
+    #                     )
+    #             else:
+    #                 imgs = []
+    #                 for vox_grid in x_0s:
+    #                     vox_grid_mesh = self.grid_to_mesh(vox_grid[0])
+    #                     img, _ = render_mesh(vox_grid_mesh)
+    #                     imgs.append(img)
+    #                 self.logger.log_image(
+    #                     "generated_renders", imgs, step=self.current_epoch
+    #                 )
 
     def generate_meshes(self, x_0s, folder_name="meshes", info="0", res=64, level=0):
         x_0s = x_0s.view(len(x_0s), -1)
@@ -485,15 +528,7 @@ class HyperDiffusion(pl.LightningModule):
         )
         return metrics
 
-    def calc_metrics(self, split_type):
-        dataset_path = os.path.join(
-            Config.config["dataset_dir"],
-            Config.config["dataset"] + f"_{self.cfg.val.num_points}_pc",
-        )
-        test_object_names = np.genfromtxt(
-            os.path.join(dataset_path, f"{split_type}_split.lst"), dtype="str"
-        )
-        print("test_object_names.length", len(test_object_names))
+    def calc_metrics(self, split_type, cond_embedding):
 
         orig_meshes_dir = f"orig_meshes/run_{wandb.run.name}"
         os.makedirs(orig_meshes_dir, exist_ok=True)
@@ -505,139 +540,19 @@ class HyperDiffusion(pl.LightningModule):
             test_object_names = test_object_names[: self.cfg.val.num_samples]
         n_points = self.cfg.val.num_points
 
-        # First process ground truth shapes
-        pcs = []
-        for obj_name in test_object_names:
-            pc = np.load(os.path.join(dataset_path, obj_name + ".npy"))
-            pc = pc[:, :3]
-
-            pc = torch.tensor(pc).float()
-            if split_type == "test":
-                pc = pc.float()
-                shift = pc.mean(dim=0).reshape(1, 3)
-                scale = pc.flatten().std().reshape(1, 1)
-                pc = (pc - shift) / scale
-            pcs.append(pc)
-        r = Rotation.from_euler("x", 90, degrees=True)
-        self.logger.experiment.log({"3d_gt": wandb.Object3D(r.apply(np.array(pcs[0])))})
-        ref_pcs = torch.stack(pcs)
-
-        # We are generating slightly more than ref_pcs
-        number_of_samples_to_generate = int(len(ref_pcs) * self.cfg.test_sample_mult)
-
         # Then process generated shapes
         sample_x_0s = []
-        test_batch_size = 100 if self.cfg.method == "hyper_3d" else self.cfg.batch_size
 
-        for _ in tqdm(range(number_of_samples_to_generate // test_batch_size)):
-            sample_x_0s.append(
-                self.diff.ddim_sample_loop(
-                    self.model, (test_batch_size, *self.image_size[1:])
-                )
-            )
-
-        if number_of_samples_to_generate % test_batch_size != 0:
-            sample_x_0s.append(
-                self.diff.ddim_sample_loop(
-                    self.model,
-                    (
-                        number_of_samples_to_generate % test_batch_size,
-                        *self.image_size[1:],
-                    ),
-                )
-            )
+        sample_x_0s = self.diff.ddim_sample_loop(
+            self.model, cond_embedding, (1, *self.image_size[1:])
+        )
 
         sample_x_0s = torch.vstack(sample_x_0s)
-        torch.save(sample_x_0s, f"{orig_meshes_dir}/prev_sample_x_0s.pth")
-        print(sample_x_0s.shape)
-        if self.cfg.dedup:
-            sample_dist = torch.cdist(
-                sample_x_0s,
-                sample_x_0s,
-                p=2,
-                compute_mode="donot_use_mm_for_euclid_dist",
-            )
-            sample_dist_min = sample_dist.kthvalue(k=2, dim=1)[0]
-            sample_dist_min_sorted = torch.argsort(sample_dist_min, descending=True)[
-                : int(len(ref_pcs) * 1.01)
-            ]
-            sample_x_0s = sample_x_0s[sample_dist_min_sorted]
-            print(
-                "sample_dist.shape, sample_x_0s.shape",
-                sample_dist.shape,
-                sample_x_0s.shape,
-            )
         torch.save(sample_x_0s, f"{orig_meshes_dir}/sample_x_0s.pth")
+        print(sample_x_0s.shape)
         print("Sampled")
-
         print("Running marching cubes")
-        sample_batch = []
-        for x_0s in tqdm(sample_x_0s):
-            if "hyper" in self.cfg.method:
-                mesh, _ = self.generate_meshes(
-                    x_0s.unsqueeze(0) / self.cfg.normalization_factor,
-                    None,
-                    res=356 if split_type == "test" else 256,
-                    level=1.386 if split_type == "test" else 0,
-                )
-                mesh = mesh[0]
-            else:
-                grid = np.where(x_0s[0].cpu() > 0, True, False)
-                vox_grid = trimesh.voxel.VoxelGrid(grid)
-                if np.any(grid):
-                    vox_mesh = vox_grid.marching_cubes
-                    vert = vox_mesh.vertices
-                    vert = vert - np.mean(vert, axis=0, keepdims=True)
-                    v_max = np.amax(vert)
-                    v_min = np.amin(vert)
-                    vert *= 0.95 / (max(abs(v_min), abs(v_max)))
-                    vox_mesh.vertices = vert
-                else:
-                    vox_mesh = vox_grid.as_boxes()
-                mesh = vox_mesh
-            if len(mesh.vertices) > 0:
-                pc = torch.tensor(mesh.sample(n_points))
-                if not self.cfg.mlp_config.params.move and "hyper" in self.cfg.method:
-                    pc = pc * 2
-                pc = pc.float()
-                if split_type == "test":
-                    pc = pc.float()
-                    shift = pc.mean(dim=0).reshape(1, 3)
-                    scale = pc.flatten().std().reshape(1, 1)
-                    pc = (pc - shift) / scale
-            else:
-                print("Empty mesh")
-                if split_type in ["val", "train"]:
-                    pc = torch.zeros_like(ref_pcs[0])
-                else:
-                    continue
-            sample_batch.append(pc)
-        print("Marching cubes completed")
 
-        print("number of samples generated:", len(sample_batch))
-        sample_batch = sample_batch[: len(ref_pcs)]
-        print("number of samples generated (after clipping):", len(sample_batch))
-        sample_pcs = torch.stack(sample_batch)
-        assert len(sample_pcs) == len(ref_pcs)
-        torch.save(sample_pcs, f"{orig_meshes_dir}/samples.pth")
-
-        self.logger.experiment.log(
-            {"3d_gen": wandb.Object3D(r.apply(np.array(sample_pcs[0])))}
-        )
-        print("Starting metric computation for", split_type)
-
-        fid = calculate_fid_3d(
-            sample_pcs.to(self.device), ref_pcs.to(self.device), self.logger
-        )
-        metrics = compute_all_metrics(
-            sample_pcs.to(self.device),
-            ref_pcs.to(self.device),
-            16 if split_type == "test" else 16,
-            self.logger,
-        )
-        metrics["fid"] = fid.item()
-
-        print("Completed metric computation for", split_type)
 
         return metrics
 

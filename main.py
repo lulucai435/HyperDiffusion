@@ -1,6 +1,6 @@
 import os
 
-from dataset import VoxelDataset, WeightDataset
+from dataset import VoxelDataset, WeightDataset, NeRFsDataset
 from hd_utils import Config, get_mlp
 from hyperdiffusion import HyperDiffusion
 
@@ -148,13 +148,20 @@ def main(cfg: DictConfig):
         test_object_names = set([str.split(".")[0] for str in test_object_names])
         # assert len(train_object_names) == train_size, f"{len(train_object_names)} {train_size}"
 
-        train_dt = WeightDataset(
-            mlps_folder_train,
-            wandb_logger,
-            model.dims,
-            mlp_kwargs,
-            cfg,
-            train_object_names,
+        # train_dt = WeightDataset(
+        #     mlps_folder_train,
+        #     wandb_logger,
+        #     model.dims,
+        #     mlp_kwargs,
+        #     cfg,
+        #     train_object_names,
+        # )
+        train_dt = NeRFsDataset(
+            json_file = os.path.join(mlps_folder_train, "train_all.json"),
+            target_split = "train",
+            num_cond = 6,
+            cond_split = "train",
+            cfg = cfg       
         )
         train_dl = DataLoader(
             train_dt,
@@ -163,21 +170,35 @@ def main(cfg: DictConfig):
             num_workers=8,
             pin_memory=True,
         )
-        val_dt = WeightDataset(
-            mlps_folder_train,
-            wandb_logger,
-            model.dims,
-            mlp_kwargs,
-            cfg,
-            val_object_names,
+        # val_dt = WeightDataset(
+        #     mlps_folder_train,
+        #     wandb_logger,
+        #     model.dims,
+        #     mlp_kwargs,
+        #     cfg,
+        #     val_object_names,
+        # )
+        # test_dt = WeightDataset(
+        #     mlps_folder_train,
+        #     wandb_logger,
+        #     model.dims,
+        #     mlp_kwargs,
+        #     cfg,
+        #     test_object_names,
+        # )
+        val_dt = NeRFsDataset(
+            json_file = os.path.join(mlps_folder_train, "test.json"),
+            target_split = "train",
+            num_cond = 6,
+            cond_split = "train",
+            cfg = cfg       
         )
-        test_dt = WeightDataset(
-            mlps_folder_train,
-            wandb_logger,
-            model.dims,
-            mlp_kwargs,
-            cfg,
-            test_object_names,
+        test_dt = NeRFsDataset(
+            json_file = os.path.join(mlps_folder_train, "test.json"),
+            target_split = "train",
+            num_cond = 6,
+            cond_split = "train",
+            cfg = cfg       
         )
     elif method == "raw_3d":
         dataset_path = os.path.join(
@@ -204,7 +225,7 @@ def main(cfg: DictConfig):
             len(train_dt), len(val_dt), len(test_dt)
         )
     )
-    input_data = next(iter(train_dl))[0]
+    input_data = next(iter(train_dl))['weights']
     print(
         "Input data shape, min, max:",
         input_data.shape,

@@ -11,7 +11,7 @@ from torch.nn import functional as F
 
 from embedder import Embedder
 from mlp_models import MLP
-
+from pdb import set_trace as bb
 
 class SelfAttention(nn.Module):
     """
@@ -310,6 +310,7 @@ class GPT(nn.Module):
         'chunk_within_input': each input's elements are subdivided into MANY tokens,
                               no mixing across inputs
         """
+        # bb()
         if split_policy == "chunk":
             # Chunk the parameter vector, not caring if one chunk contains parameters
             # from different layers:
@@ -434,6 +435,7 @@ class Transformer(nn.Module):
         if self.use_global_residual:
             for out_proj in self.decoder.output_parameter_projections:
                 out_proj[-1].weight.data.zero_()
+        self.cond_embedder = nn.Linear(257, 8320)
 
     @staticmethod
     def get_scalar_token_size(num_frequencies):
@@ -469,9 +471,13 @@ class Transformer(nn.Module):
             input_parameter_names.extend(input_parameter_names)
 
         # Account for the scalar inputs (diffusion timestep and loss/error/return inputs):
-        scalar_token_size = [self.get_scalar_token_size(num_frequencies)]
+        # scalar_token_size = [self.get_scalar_token_size(num_frequencies)]
+        scalar_token_size = [8320]
         input_parameter_sizes.extend([scalar_token_size])
-        input_parameter_names.extend(["timestep_embedding"])
+        input_parameter_names.extend(["timestep+cond_embedding"])
+        # cond_embedding_size = 8320
+        # input_parameter_sizes.extend([cond_embedding_size])
+        # input_parameter_names.extend(["cond_embedding"])
         return input_parameter_sizes, output_parameter_sizes, input_parameter_names
 
     def configure_optimizers(self, lr, wd, betas):
@@ -492,7 +498,7 @@ class Transformer(nn.Module):
         total_norm = total_norm**0.5
         return total_norm
 
-    def forward(self, x, t, x_prev=None):
+    def forward(self, x, t, cond, x_prev=None):
         """
         Full G.pt forward pass.
         ----------------------------------------------
@@ -509,6 +515,8 @@ class Transformer(nn.Module):
         ----------------------------------------------
         """
         t_embedding = self.scalar_embedder(t)
+        t_embedding = self.cond_embedder(t_embedding)
+        t_embedding = t_embedding + cond
         # loss_embedding = self.embed_loss(loss_target, loss_prev)
         if self.use_global_residual:
             x_prev = x_prev.unsqueeze(0).repeat((len(x), 1))
@@ -516,7 +524,8 @@ class Transformer(nn.Module):
             inp = [x, x_prev, t_embedding]
         else:
             inp = [x, t_embedding]
-        inp = torch.cat(inp, 1)
+        inp = torch.cat(inp, -1)
+        # bb()
         output = self.decoder(inp)
         # TODO: Global residual connection:
         if self.use_global_residual:
